@@ -1,272 +1,234 @@
-#include <Wire.h>
-#include <BH1750.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <WiFiNINA.h>
+#include <PubSubClient.h>
+#include <Servo.h>
 
-// PIN DEFINITIONS
-// PIR motion sensor is connected to digital pin 2
-const int PIR_PIN = 2;
-// Slider switch is connected to digital pin 3
-const int SWITCH_PIN = 3;
-// LED 1 represents the porch light
-const int LED1_PIN = 5;
-// LED 2 represents the hallway light
-const int LED2_PIN = 6;
+// --- Network & MQTT Settings ---
+char ssid[] = "Shruti";       // Hotspot Name
+char pass[] = "shruti04";     // Hotspot Password
 
-// BH1750 LIGHT SENSOR
-// Create an object for communicating with the BH1750
-// BH1750 measures the surrounding light intensity in lux.
-BH1750 lightSensor;
+const char* mqtt_server   = "10.113.144.144";
+const char* scan_topic    = "library/rfid/scan";
+const char* door_topic    = "library/door/control";
+const char* timeout_topic = "library/door/timeout";
 
+// --- Hardware Pin Definitions ---
+#define SS_PIN     10
+#define RST_PIN    9
 
-// LIGHT THRESHOLD:
-// If the measured light level is below 50 lux,
-// the environment is considered dark.
-// The system will automatically turn the lights ON
-// when motion is detected only if the light level
-// is below this threshold.
-const float DARK_THRESHOLD = 50.0;
+#define SERVO_PIN  3
+#define IR_PIN     4
+#define BUZZER_PIN 5
 
-// INTERRUPT FLAGS:
-// These variables are used as flags to communicate  between the interrupt service routines (ISRs) and the main loop.
-// 'volatile' is important because these variables can be changed at any time by an interrupt.
-volatile bool motionDetected = false;
-volatile bool switchActivated = false;
+// Change to LOW if sensor outputs LOW when beam is broken
+#define IR_TRIGGER_STATE HIGH
 
-// PIR MOTION INTERRUPT SERVICE ROUTINE:
-// This function is automatically called when the PIR sensor detects a rising-edge signal.
-// The ISR should be kept short and simple.
-// Instead of controlling the lights directly here, we simply set a flag.
-//
-// The main loop will later check this flag and
-// perform the required actions.
-void motionISR()
-{
-    motionDetected = true;
+// --- Global Objects & Variables ---
+MFRC522 rfidReader(SS_PIN, RST_PIN);
+WiFiClient wifiClient;
+PubSubClient mqttClient(wifiClient);
+Servo doorServo;
+
+bool isDoorOpen = false;
+String lastScannedUID = "";
+unsigned long lastScanTime = 0;
+
+// --- Helper Functions ---
+
+void playTailgateAlarm() {
+  digitalWrite(BUZZER_PIN, HIGH); delay(100); digitalWrite(BUZZER_PIN, LOW); delay(100);
+  digitalWrite(BUZZER_PIN, HIGH); delay(100); digitalWrite(BUZZER_PIN, LOW);
 }
 
-// SLIDER SWITCH INTERRUPT SERVICE ROUTINE: 
-// This function is automatically called when the slider switch produces a falling-edge signal.
-//
-// Again, the ISR only sets a flag.
-// The actual lighting operation is handled inside the main loop.
-void switchISR()
-{
-    switchActivated = true;
+// Debounce helper to filter IR sensor noise (must be broken continuously for >80ms)
+bool isIRBeamBroken() {
+  if (digitalRead(IR_PIN) == IR_TRIGGER_STATE) {
+    delay(80); // Noise filter debounce
+    return (digitalRead(IR_PIN) == IR_TRIGGER_STATE);
+  }
+  return false;
 }
 
-// SETUP FUNCTION:
-// setup() runs only once when the Arduino starts or when it is reset.
-void setup()
-{
-    // Start serial communication so that sensor readings and system messages can be viewed in the Serial Monitor.
-    Serial.begin(115200);
-
-    // LED CONFIGURATION:
-    // Configure both LED pins as OUTPUT pins because the Arduino needs to control their ON/OFF state.
-    pinMode(LED1_PIN, OUTPUT);
-    pinMode(LED2_PIN, OUTPUT);
-
-    // Make sure both lights are OFF when the system starts.
-    digitalWrite(LED1_PIN, LOW);
-    digitalWrite(LED2_PIN, LOW);
-
-    // PIR SENSOR CONFIGURATION:
-    // Configure the PIR sensor pin as an INPUT.
-    // The PIR sensor sends a signal when motion is detected.
-    pinMode(PIR_PIN, INPUT);
-
-    // SWITCH CONFIGURATION:
-    // INPUT_PULLUP enables the Arduino's internal pull-up resistor.
-    // This means the switch normally reads HIGH.
-    // When the switch is activated, the pin is connected to GND and reads LOW.
-    pinMode(SWITCH_PIN, INPUT_PULLUP);
-
-    // I2C INITIALISATION:
-
-    // Start I2C communication.
-    // The BH1750 light sensor communicates with the Arduino using the I2C communication protocol.
-    Wire.begin();
-
-    // BH1750 INITIALISATION:
-
-    // Try to start communication with the BH1750 sensor.
-    if (lightSensor.begin())
-    {
-        // This message confirms that the sensor was detected.
-        Serial.println("BH1750 initialised successfully.");
-    }
-    else
-    {
-        // This message appears if the Arduino cannot communicate with the BH1750.
-        Serial.println("Error: BH1750 not detected.");
-    }
-
-    // HARDWARE INTERRUPT CONFIGURATION:
-
-    // Attach an interrupt to the PIR sensor.
-
-    // digitalPinToInterrupt(PIR_PIN) converts the pin number into the interrupt number supported by the Arduino.
-    //
-    // motionISR is the function that will be executed when the interrupt occurs.
-
-    // RISING means the interrupt occurs when the signal changes from LOW to HIGH.
-    attachInterrupt(
-        digitalPinToInterrupt(PIR_PIN),
-        motionISR,
-        RISING
-    );
-
-    // Attach an interrupt to the slider switch.
-    // The switch uses INPUT_PULLUP, so its normal state is HIGH. When activated, it changes to LOW.
-    //
-    // FALLING detects the HIGH-to-LOW transition.
-    attachInterrupt(
-        digitalPinToInterrupt(SWITCH_PIN),
-        switchISR,
-        FALLING
-    );
-
-    // START-UP MESSAGES:
-
-    Serial.println("System Initialised.");
-    Serial.println("Waiting for events...");
-}
-
-// MAIN LOOP:
-
-// loop() runs repeatedly after setup() has finished.
-// The program continuously:
-// 1. Reads the light level.
-// 2. Checks for motion.
-// 3. Checks for switch activation.
-// 4. Controls the lights according to the event.
-void loop()
-{
-    // READ LIGHT INTENSITY:
-    // Read the current light intensity from the BH1750.
-    // The value is returned in lux.
-    float lux = lightSensor.readLightLevel();
-
-
-    // Display the current light intensity in the
-    // Serial Monitor for monitoring and testing.
-    Serial.print("Light intensity: " + lux + " lux");
-
-    // MOTION INTERRUPT HANDLING:
-
-    // Check whether the PIR interrupt has detected motion.
-    if (motionDetected)
-    {
-        // Temporarily disable interrupts while changing the shared interrupt flag.
-        noInterrupts();
-
-        // Reset the flag so the same event is not processed repeatedly.
-        motionDetected = false;
-
-        // Enable interrupts again after updating the flag.
-        interrupts();
-
-        // Display a message showing that motion was detected.
-        Serial.println("Motion detected!");
-
-        // CHECK WHETHER THE ENVIRONMENT IS DARK:
-
-        // Automatic lighting should only occur when
-        // the environment is darker than the threshold.
-        if (lux < DARK_THRESHOLD)
-        {
-            Serial.println("Environment is dark. Automatic lighting activated.");
-
-            // Turn both porch and hallway LEDs ON.
-            turnLightsOn();
-
-            // Keep the lights ON for 3 seconds.
-            delay(3000);
-
-            // Turn both lights OFF after 3 seconds.
-            turnLightsOff();
+// Handle passage after UNLOCK signal is received from Pi
+void executeDoorPassageSequence() {
+  isDoorOpen = true;
+  Serial.println("[GATE UNLOCKED] Opening barrier to 90 degrees...");
+  doorServo.write(90);
+  
+  unsigned long windowStart = millis();
+  bool personPassed = false;
+  
+  // 5-Second passage window
+  while (millis() - windowStart < 5000) {
+    mqttClient.loop();
+    
+    if (isIRBeamBroken()) {
+      Serial.println("[IR SENSOR] Person entering barrier...");
+      personPassed = true;
+      
+      unsigned long beamBreakStart = millis();
+      bool obstructionAlerting = false;
+      
+      // Wait until person clears the beam (or alarm if standing > 7s)
+      while (isIRBeamBroken()) {
+        if (millis() - beamBreakStart > 7000) {
+          Serial.println("[OBSTRUCTION ALARM] Doorway blocked > 7 seconds!");
+          digitalWrite(BUZZER_PIN, HIGH); delay(150);
+          digitalWrite(BUZZER_PIN, LOW);  delay(150);
+          obstructionAlerting = true;
         }
-        else
-        {
-            // If the environment is bright,
-            // motion will not activate the lights.
-            Serial.println("Environment is bright. Lights remain OFF.");
-        }
-
-        // Print a blank line to make Serial Monitor
-        // output easier to read.
-        Serial.println();
+        delay(50);
+      }
+      
+      if (obstructionAlerting) {
+        digitalWrite(BUZZER_PIN, LOW);
+      }
+      
+      Serial.println("[IR SENSOR] Beam cleared. Checking for tailgater...");
+      delay(200); // Short grace window to check if a second person follows
+      
+      // Check if a second person immediately breaks the beam
+      if (isIRBeamBroken()) {
+        Serial.println("[TAILGATING BREACH] Second person detected!");
+        playTailgateAlarm();
+      }
+      
+      break; // Exit passage loop to close door immediately behind 1st person
     }
+    delay(20);
+  }
 
-    // SLIDER SWITCH INTERRUPT HANDLING:
+  // Handle Walk-Away Timeout if nobody entered
+  if (!personPassed) {
+    Serial.println("[TIMEOUT] 5s elapsed with no passage. Closing door silently.");
+    mqttClient.publish(timeout_topic, lastScannedUID.c_str());
+  } else {
+    Serial.println("[SUCCESS] Passage complete. Closing barrier.");
+  }
 
-    // Check whether the slider switch interrupt has been triggered.
-    if (switchActivated)
-    {
-        // Temporarily disable interrupts while modifying the shared flag.
-        noInterrupts();
-
-        // Reset the flag after detecting the event.
-        switchActivated = false;
-
-        // Enable interrupts again.
-        interrupts();
-
-
-        // Display a message showing that the switch was activated.
-        Serial.println("Slider switch activated!");
-        Serial.println("Manual lighting activated.");
-
-
-        // Turn both lights ON.
-        // Unlike the automatic motion system, the manual switch does not check the light level.
-        turnLightsOn();
-
-        // Keep the lights ON for 3 seconds.
-        delay(3000);
-
-        // Turn the lights OFF after 3 seconds.
-        turnLightsOff();
-
-        // Print a blank line for easier Serial Monitor reading.
-        Serial.println();
-    }
-    // LOOP DELAY:
-    // This reduces the frequency of Serial Monitor messages
-    // and gives the system a short processing interval.
-    delay(500);
+  doorServo.write(0); // Close barrier
+  delay(500);
+  isDoorOpen = false;
 }
 
-// LIGHT CONTROL FUNCTIONS:
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String message = "";
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  
+  Serial.print("\n[MQTT RECEIVED] Command: ");
+  Serial.println(message);
 
-// This function turns both lights ON.
-// Creating a separate function makes the program easier to read and avoids repeating the same digitalWrite()
-// commands in multiple places.
-void turnLightsOn()
-{
-    // Turn ON the porch light.
-    digitalWrite(LED1_PIN, HIGH);
-
-    // Turn ON the hallway light.
-    digitalWrite(LED2_PIN, HIGH);
-
-
-    // Display the status of each light.
-    Serial.println("Porch light ON");
-    Serial.println("Hallway light ON");
+  if (message == "UNLOCK") {
+    executeDoorPassageSequence();
+  } else if (message == "DENIED") {
+    // SILENT DENIAL: No beeps, door stays locked at 0 degrees
+    Serial.println("[ACCESS DENIED] Silent refusal. Door remains locked.");
+  }
 }
 
-// TURN LIGHTS OFF:
-// This function turns both lights OFF.
-// It is called after the 3-second lighting period has finished.
-void turnLightsOff()
-{
-    // Turn OFF the porch light.
-    digitalWrite(LED1_PIN, LOW);
+void setup() {
+  Serial.begin(9600);
+  
+  // Force buzzer LOW as first line of execution
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  
+  pinMode(RST_PIN, OUTPUT);
+  digitalWrite(RST_PIN, HIGH);
+  
+  pinMode(IR_PIN, INPUT_PULLUP);
 
-    // Turn OFF the hallway light.
-    digitalWrite(LED2_PIN, LOW);
+  doorServo.attach(SERVO_PIN);
+  doorServo.write(0); // Ensure door starts closed
+  isDoorOpen = false;
 
-    // Display the status of each light.
-    Serial.println("Porch light OFF");
-    Serial.println("Hallway light OFF");
+  SPI.begin();
+  rfidReader.PCD_Init();
+  
+  connectToWiFi();
+  mqttClient.setServer(mqtt_server, 1883);
+  mqttClient.setCallback(mqttCallback);
+  
+  Serial.println("\n[SYSTEM BOOT] Waiting 2s for IR sensor to stabilize...");
+  delay(2000); // Warm-up buffer
+  
+  Serial.println("[SYSTEM READY] IoT Anti-Tailgating Barrier Active.");
+}
+
+void loop() {
+  if (!mqttClient.connected()) {
+    reconnectMQTT();
+  }
+  mqttClient.loop();
+
+  digitalWrite(RST_PIN, HIGH);
+
+  // Check for unauthorized breach when door is CLOSED
+  if (!isDoorOpen && isIRBeamBroken()) {
+    Serial.println("[SECURITY ALARM] Unauthorized breach detected!");
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(100);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(150);
+  }
+
+  // Scan RFID Card
+  if (rfidReader.PICC_IsNewCardPresent() && rfidReader.PICC_ReadCardSerial()) {
+    String scannedUID = formatUID(rfidReader.uid.uidByte, rfidReader.uid.size);
+    
+    // 3-Second cooldown debounce per UID
+    if (scannedUID != lastScannedUID || (millis() - lastScanTime > 3000)) {
+      lastScannedUID = scannedUID;
+      lastScanTime = millis();
+      
+      Serial.print("\n[CARD SCANNED] UID: ");
+      Serial.println(scannedUID);
+
+      // Publish scan payload to Pi server
+      mqttClient.publish(scan_topic, scannedUID.c_str());
+    }
+
+    rfidReader.PICC_HaltA();
+    rfidReader.PCD_StopCrypto1();
+  }
+}
+
+void connectToWiFi() {
+  Serial.print("Connecting to Wi-Fi: ");
+  Serial.println(ssid);
+  while (WiFi.begin(ssid, pass) != WL_CONNECTED) {
+    delay(1000);
+    Serial.print(".");
+  }
+  Serial.println("\n[Wi-Fi CONNECTED] Local IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+void reconnectMQTT() {
+  while (!mqttClient.connected()) {
+    Serial.print("Connecting to MQTT Broker...");
+    if (mqttClient.connect("Nano33IoT_BarrierNode")) {
+      Serial.println(" Connected!");
+      mqttClient.subscribe(door_topic);
+    } else {
+      Serial.print(" Failed (rc=");
+      Serial.print(mqttClient.state());
+      Serial.println("). Retrying in 2s...");
+      delay(2000);
+    }
+  }
+}
+
+String formatUID(byte *buffer, byte bufferSize) {
+  String uidStr = "";
+  for (byte i = 0; i < bufferSize; i++) {
+    if (buffer[i] < 0x10) uidStr += "0";
+    uidStr += String(buffer[i], HEX);
+    if (i < bufferSize - 1) uidStr += " ";
+  }
+  uidStr.toUpperCase();
+  return uidStr;
 }
